@@ -1,0 +1,1019 @@
+{
+  "name": "AI Review Assistant — MVP v6 (OpenRouter, Fixed Buttons + Cancel)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ai-review-bot-v5-or-9c31e7b4",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "a68b2637-0b2f-4b09-b4f9-dd8cc6fd4843",
+      "name": "Telegram Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -1260,
+        120
+      ],
+      "webhookId": "d5a1f447-dece-4293-a08f-41bc2210e14d"
+    },
+    {
+      "parameters": {
+        "events": [
+          "activate",
+          "update",
+          "init"
+        ]
+      },
+      "id": "9514e032-4669-4239-ac65-12246864c10c",
+      "name": "Setup Trigger",
+      "type": "n8n-nodes-base.n8nTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1260,
+        -220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const safeEnv = (name) => { try { return String($env?.[name] || ''); } catch { return ''; } };\nlet base = '';\nconst candidates = [\n  safeEnv('N8N_WEBHOOK_URL'),\n  safeEnv('WEBHOOK_URL'),\n  safeEnv('N8N_EDITOR_BASE_URL'),\n].filter(Boolean).map(v => v.replace(/\\/+$/, ''));\nbase = candidates[0] || '';\nif (!base) {\n  try {\n    const resume = String($execution?.resumeUrl || '');\n    if (resume) base = resume.replace(/\\/webhook-waiting\\/.*$/, '').replace(/\\/+$/, '');\n  } catch {}\n}\nif (!base) {\n  const host = safeEnv('N8N_HOST');\n  if (host) base = `${safeEnv('N8N_PROTOCOL') || 'https'}://${host}`.replace(/\\/+$/, '');\n}\nif (!base || !/^https:\\/\\//i.test(base)) throw new Error('Не удалось определить публичный HTTPS URL n8n для Telegram webhook.');\nreturn [{json: {\n  webhook_url: `${base}/webhook/ai-review-bot-v5-or-9c31e7b4`,\n  setup_event: $json.event || 'unknown'\n}}];"
+      },
+      "id": "9cebd962-3dfc-4198-b122-084531ff4527",
+      "name": "Prepare Webhook Registration",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1020,
+        -220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telegram.org/botYOUR_TELEGRAM_BOT_TOKEN/setWebhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ url: $json.webhook_url, allowed_updates: ['message','callback_query'], secret_token: 'YOUR_TELEGRAM_WEBHOOK_SECRET', drop_pending_updates: false }) }}",
+        "options": {}
+      },
+      "id": "ae537988-76e2-4eca-8870-79c7e9524500",
+      "name": "Register Telegram Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -760,
+        -220
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first();\nconst env = item.json || {};\nconst headers = env.headers || {};\nconst secret = String(headers['x-telegram-bot-api-secret-token'] || headers['X-Telegram-Bot-Api-Secret-Token'] || '');\nif (secret !== 'YOUR_TELEGRAM_WEBHOOK_SECRET') return [];\nconst update = env.body ?? env;\nreturn [{json: { update }}];"
+      },
+      "id": "c4bf938b-b23d-4bd8-b66f-5f45e5e9308b",
+      "name": "Normalize Telegram Update",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1020,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first();\nconst u = item.json?.update ?? item.json ?? {};\nconst message = u.message ?? u.edited_message ?? null;\nconst callback = u.callback_query ?? null;\nconst chatId = message?.chat?.id ?? callback?.message?.chat?.id;\nif (!chatId) return [];\nif (String(chatId) !== 'YOUR_ALLOWED_CHAT_ID') return [];\n\nconst key = String(chatId);\nconst text = String(message?.text ?? message?.caption ?? '').trim();\nconst cb = String(callback?.data ?? '');\nconst photos = Array.isArray(message?.photo) ? message.photo : [];\nconst largestPhoto = photos.length ? photos[photos.length - 1] : null;\nconst imageDocument = message?.document && String(message.document.mime_type || '').startsWith('image/') ? message.document : null;\nconst imageFileId = largestPhoto?.file_id || imageDocument?.file_id || '';\nconst imageMimeType = largestPhoto ? 'image/jpeg' : (imageDocument?.mime_type || 'image/jpeg');\n\nconst store = $getWorkflowStaticData('global');\nif (!store.sessions) store.sessions = {};\nlet session = store.sessions[key];\n\nconst out = (data = {}) => [{json: {\n  chat_id: chatId,\n  callback_id: callback?.id ?? '',\n  callback_ack: callback?.id ? 'yes' : 'no',\n  ...data,\n}}];\n\nconst ensureSession = () => {\n  if (!session) {\n    session = { stage: 'waiting_company' };\n    store.sessions[key] = session;\n  }\n  return session;\n};\nconst clearLastReview = () => {\n  delete session.last_review;\n  delete session.last_analysis;\n  delete session.last_answer;\n};\nconst restoreAfterCancel = () => {\n  if (session.stage === 'waiting_context') {\n    session.stage = 'waiting_review';\n    return 'Отменено. Дополнительный контекст не добавлен.';\n  }\n  if (['waiting_company_edit','waiting_platform_edit'].includes(session.stage)) {\n    session.stage = session.settings_return_stage || 'waiting_review';\n    delete session.settings_return_stage;\n    return 'Отменено. Настройки не изменены.';\n  }\n  if (session.settings_return_stage) {\n    session.stage = session.settings_return_stage;\n    delete session.settings_return_stage;\n    return 'Отменено. Настройки не изменены.';\n  }\n  return 'Отменено.';\n};\n\nif (text === '/start') {\n  session = { stage: 'waiting_company' };\n  store.sessions[key] = session;\n  return out({action:'plain', ui_text:'Привет! Я помогу проанализировать отзыв и подготовить ответ от лица компании.\\n\\nЧем занимается ваша компания? Напишите коротко, например: «Стоматология» или «Кухни на заказ».'});\n}\n\nif (text === '/settings') {\n  ensureSession();\n  session.settings_return_stage = session.stage;\n  return out({action:'settings_menu'});\n}\n\nif (text === '/cancel') {\n  ensureSession();\n  return out({action:'plain', ui_text:restoreAfterCancel()});\n}\n\nif (!session) {\n  session = { stage:'waiting_company' };\n  store.sessions[key] = session;\n  return out({action:'plain', ui_text:'Для начала напишите, чем занимается ваша компания.'});\n}\n\nconst platformMap = {\n  platform_avito: 'Avito',\n  platform_maps: 'Яндекс Карты / 2ГИС',\n  platform_marketplaces: 'Маркетплейсы (WB / Ozon / Яндекс Маркет)',\n};\n\nif (cb === 'cancel_action') {\n  return out({action:'plain', ui_text:restoreAfterCancel()});\n}\n\nif (cb === 'settings') {\n  session.settings_return_stage = session.stage;\n  return out({action:'settings_menu'});\n}\n\nif (platformMap[cb]) {\n  const wasEdit = session.stage === 'waiting_platform_edit';\n  session.platform = platformMap[cb];\n  clearLastReview();\n  session.stage = 'waiting_review';\n  delete session.settings_return_stage;\n  return out({action:'plain', ui_text:`${wasEdit ? 'Площадка изменена' : 'Площадка'}: ${session.platform}\\n\\nОтправьте текст или скриншот одного отзыва.`});\n}\n\nif (cb === 'settings_company') {\n  session.settings_return_stage = session.settings_return_stage || session.stage || 'waiting_review';\n  session.stage = 'waiting_company_edit';\n  return out({action:'plain', show_cancel:true, ui_text:'Напишите новый тип компании.'});\n}\nif (cb === 'settings_platform') {\n  session.settings_return_stage = session.settings_return_stage || session.stage || 'waiting_review';\n  session.stage = 'waiting_platform_edit';\n  return out({action:'platform_menu', show_cancel:true});\n}\n\nif (['regenerate','shorter','friendlier','add_context'].includes(cb)) {\n  if (!session.last_review || !session.last_analysis || !session.last_answer) {\n    session.stage = 'waiting_review';\n    return out({action:'plain', ui_text:'Сначала отправьте отзыв текстом или скриншотом.'});\n  }\n  if (cb === 'add_context') {\n    session.stage = 'waiting_context';\n    return out({action:'plain', show_cancel:true, ui_text:'Напишите дополнительную информацию, которую нужно учесть в новом ответе.'});\n  }\n  return out({action:'revise_answer', revision_type:cb, company_type:session.company_type, platform:session.platform, last_review:session.last_review, last_analysis:session.last_analysis, last_answer:session.last_answer});\n}\n\nif (session.stage === 'waiting_company') {\n  if (!text) return out({action:'plain', ui_text:'Напишите тип компании текстом.'});\n  session.company_type = text.slice(0,300);\n  clearLastReview();\n  session.stage = 'waiting_platform';\n  return out({action:'platform_menu'});\n}\n\nif (session.stage === 'waiting_company_edit') {\n  if (!text) return out({action:'plain', show_cancel:true, ui_text:'Напишите новый тип компании текстом.'});\n  session.company_type = text.slice(0,300);\n  clearLastReview();\n  session.stage = 'waiting_review';\n  delete session.settings_return_stage;\n  if (!session.platform) {\n    session.stage = 'waiting_platform';\n    return out({action:'platform_menu'});\n  }\n  return out({action:'plain', ui_text:`Тип компании изменён: ${session.company_type}\\n\\nПлощадка остаётся: ${session.platform}\\nОтправьте новый отзыв текстом или скриншотом.`});\n}\n\nif (session.stage === 'waiting_platform') return out({action:'platform_menu'});\nif (session.stage === 'waiting_platform_edit') return out({action:'platform_menu', show_cancel:true});\n\nif (session.stage === 'waiting_context') {\n  if (!text) return out({action:'plain', show_cancel:true, ui_text:'Дополнительный контекст нужно отправить текстом.'});\n  return out({action:'revise_answer', revision_type:'context', additional_context:text.slice(0,2000), company_type:session.company_type, platform:session.platform, last_review:session.last_review, last_analysis:session.last_analysis, last_answer:session.last_answer});\n}\n\nif (session.stage === 'waiting_review') {\n  if (imageFileId) return out({action:'fetch_photo', file_id:imageFileId, image_mime_type:imageMimeType, review_source:'photo', company_type:session.company_type, platform:session.platform});\n  if (text) return out({action:'analyze_review', review_source:'text', review_text:text.slice(0,8000), company_type:session.company_type, platform:session.platform});\n  return out({action:'plain', ui_text:'Отправьте текст или скриншот одного отзыва.'});\n}\n\nsession.stage = 'waiting_company';\nreturn out({action:'plain', ui_text:'Напишите, чем занимается ваша компания.'});"
+      },
+      "id": "27737ca7-81e3-45c2-a97b-aa2320ae4031",
+      "name": "Route & Session",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -760,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "928eb41c-e0d4-49b1-8fd9-489f88e6a8a7",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "plain",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "plain"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "a5820bf3-ee07-47a6-ad75-5c512b387698",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "platform_menu",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "platform_menu"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "d910761e-3507-428f-9e19-b890803d695d",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "fetch_photo",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "fetch_photo"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "2b0a8c9d-d54c-403d-82b5-8ae7255e846f",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "analyze_review",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "analyze_review"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "1c4ba050-d636-43b3-803c-0691fda9a29e",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "revise_answer",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "revise_answer"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "eae6240c-2be7-46e2-bd28-546d6ab8bf7c",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "settings_menu",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "settings_menu"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "ea28e68d-c19a-40ef-91ae-9ad1beb2ed9a",
+      "name": "Action Switch",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -500,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "if (!$json.callback_id) return [];\nreturn [{json:{callback_id:$json.callback_id}}];"
+      },
+      "id": "10ec1a39-f78b-4ca2-982f-cfce2f515aeb",
+      "name": "Prepare Callback Ack",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -500,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telegram.org/botYOUR_TELEGRAM_BOT_TOKEN/answerCallbackQuery",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ callback_query_id: $json.callback_id }) }}",
+        "options": {}
+      },
+      "id": "c9960f71-bec6-40b0-9977-c586ce1f884b",
+      "name": "Ack Callback",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -260,
+        500
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 300
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telegram.org/botYOUR_TELEGRAM_BOT_TOKEN/sendMessage",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ chat_id: $json.chat_id, text: $json.ui_text, parse_mode: 'HTML', ...($json.show_cancel ? { reply_markup: { inline_keyboard: [[{text:'❌ Отмена',callback_data:'cancel_action'}]] } } : {}) }) }}",
+        "options": {}
+      },
+      "id": "c6939db9-533a-42b5-adb2-0b4afa65658f",
+      "name": "Send Plain",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -180,
+        -80
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 500
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telegram.org/botYOUR_TELEGRAM_BOT_TOKEN/sendMessage",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ chat_id: $json.chat_id, text: 'Выберите площадку, где опубликован отзыв:', parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{text:'Avito',callback_data:'platform_avito'}],[{text:'Яндекс Карты / 2ГИС',callback_data:'platform_maps'}],[{text:'Маркетплейсы',callback_data:'platform_marketplaces'}], ...($json.show_cancel ? [[{text:'❌ Отмена',callback_data:'cancel_action'}]] : [])] } }) }}",
+        "options": {}
+      },
+      "id": "e4a4fc9f-1f87-4f50-ac45-e5a69d3a41d3",
+      "name": "Choose Platform",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -180,
+        20
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 500
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telegram.org/botYOUR_TELEGRAM_BOT_TOKEN/sendMessage",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ chat_id: $json.chat_id, text: 'Что изменить?', parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{text:'🏢 Тип компании',callback_data:'settings_company'}],[{text:'📍 Площадка',callback_data:'settings_platform'}],[{text:'❌ Отмена',callback_data:'cancel_action'}]] } }) }}",
+        "options": {}
+      },
+      "id": "ff9337e7-2baf-46a8-bfd4-56caf03c8c19",
+      "name": "Settings Menu",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -180,
+        380
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 500
+    },
+    {
+      "parameters": {
+        "url": "={{ 'https://api.telegram.org/botYOUR_TELEGRAM_BOT_TOKEN/getFile?file_id=' + encodeURIComponent($json.file_id) }}",
+        "options": {}
+      },
+      "id": "668b993e-d68c-4a8e-808a-89d7c4893544",
+      "name": "Telegram Get File",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -180,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('Route & Session').first().json;\nconst filePath = String($json?.result?.file_path || '');\nif (!filePath) return [{json:{chat_id:ctx.chat_id, photo_next:'error', ui_text:'Не удалось скачать изображение из Telegram. Пришлите скриншот ещё раз или отправьте отзыв текстом.'}}];\nreturn [{json:{chat_id:ctx.chat_id, photo_next:'download', download_url:`https://api.telegram.org/file/botYOUR_TELEGRAM_BOT_TOKEN/${filePath}`}}];"
+      },
+      "id": "67e7f6fc-181a-4646-b8b8-104bcf21c63c",
+      "name": "Prepare Photo Download",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        40,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "90aadfdd-8541-4e2a-9d35-087633c3dbec",
+                    "leftValue": "={{ $json.photo_next }}",
+                    "rightValue": "download",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "download"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "1aa677be-b9e0-4ef5-a7ab-236c073b216f",
+                    "leftValue": "={{ $json.photo_next }}",
+                    "rightValue": "error",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "error"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "0d61aff8-3321-4d11-abf5-55e6b594f14c",
+      "name": "Photo File Switch",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        260,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.download_url }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file",
+              "outputPropertyName": "data"
+            }
+          }
+        }
+      },
+      "id": "b3c48a6a-da55-4329-a5ec-09a617336d03",
+      "name": "Download Photo",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        480,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first();\nconst j = $('Route & Session').first().json;\nconst isMarket = String(j.platform).startsWith('Маркетплейсы');\n\nconst platformRules = j.platform === 'Avito'\n  ? 'Avito: отвечай живо и прямо. Фокус на сделке, товаре/услуге, сроках, коммуникации и договорённостях.'\n  : j.platform === 'Яндекс Карты / 2ГИС'\n    ? 'Яндекс Карты / 2ГИС: это публичная репутационная площадка. Ответ увидят будущие клиенты. Не вступай в публичный конфликт и не признавай неподтверждённые факты.'\n    : 'Маркетплейсы: фокус на конкретном товаре, качестве, характеристиках, комплектации, упаковке и доставке. Не бери на продавца ответственность за доставку или площадку без оснований.';\n\nconst instructions = `Ты обрабатываешь ОДИН клиентский отзыв для бизнеса.\nКомпания: ${j.company_type}\nПлощадка: ${j.platform}\n\nСначала прочитай отзыв, затем проанализируй его и сразу подготовь готовый ответ компании.\n\nЕСЛИ ВХОД — СКРИНШОТ:\n- Найди основной текст одного клиентского отзыва.\n- Аватар, имя, дата, звёзды, фотографии еды/товара и элементы интерфейса НЕ являются отдельными отзывами.\n- Если основной текст читается и смысл понятен, status должен быть \"ok\". Не требуй идеального OCR каждой мелкой подписи.\n- \"unreadable\" только если основной текст реально нельзя понять.\n- \"multiple_reviews\" только если на изображении видно два или больше самостоятельных текстовых отзывов разных пользователей.\n- review_text: только текст отзыва, без даты и интерфейса.\n\nАНАЛИЗ:\n- sentiment: positive / neutral / negative. Для смешанного отзыва выбери доминирующую тональность; если баланс примерно равный — neutral.\n- topic: конкретная главная тема, максимум 8 слов.\n- severity: low / medium / high.\n- requires_human=true при судах, полиции, мошенничестве, угрозах, травмах/вреде здоровью, утечке персональных данных, крупном денежном конфликте или другой ситуации, где опасно отвечать без проверки.\n- issue_source для маркетплейса: product / seller / marketplace / delivery / unclear. Для остальных — unclear.\n\nОТВЕТ КОМПАНИИ:\n${platformRules}\n- Пиши по-русски, естественно и конкретно, без канцелярита и типичных AI-фраз.\n- Реагируй именно на содержание отзыва.\n- Не выдумывай факты.\n- Не спорь и не хами.\n- Не обещай скидки, возвраты, компенсации или наказание сотрудников без подтверждения.\n- Не признавай неподтверждённую юридическую вину.\n- Позитивный: 1–2 предложения. Нейтральный: 1–3. Негативный: 2–4.\n- При высокой критичности всё равно дай осторожный черновик.\n${isMarket ? '- Не перекладывай автоматически проблемы доставки на продавца.' : ''}\n\nВерни ТОЛЬКО JSON-объект без Markdown и пояснений, строго с ключами:\n{\"status\":\"ok|no_review|multiple_reviews|unreadable\",\"review_text\":\"...\",\"sentiment\":\"positive|neutral|negative\",\"topic\":\"...\",\"severity\":\"low|medium|high\",\"requires_human\":false,\"issue_source\":\"product|seller|marketplace|delivery|unclear\",\"answer\":\"...\"}`;\n\nlet content;\nif (j.review_source === 'photo') {\n  const buffer = await this.helpers.getBinaryDataBuffer(0, 'data');\n  if (!buffer || buffer.length < 100) throw new Error('Downloaded Telegram image is empty or too small');\n  const allowed = ['image/jpeg','image/png','image/webp','image/gif'];\n  const sourceMime = String(j.image_mime_type || item.binary?.data?.mimeType || 'image/jpeg').toLowerCase();\n  const mime = allowed.includes(sourceMime) ? sourceMime : 'image/jpeg';\n  const dataUrl = `data:${mime};base64,${buffer.toString('base64')}`;\n  content = [\n    {type:'text', text:instructions},\n    {type:'image_url', image_url:{url:dataUrl}}\n  ];\n} else {\n  content = [{type:'text', text:`${instructions}\\n\\nТЕКСТ ОТЗЫВА:\\n${j.review_text}`}];\n}\n\nconst openrouter_body = {\n  models: ['google/gemini-3.1-flash-lite','qwen/qwen3.7-flash'],\n  messages: [{role:'user', content}],\n  response_format: {type:'json_object'},\n  max_tokens: 900,\n  temperature: 0.2,\n  reasoning: {effort:'minimal', exclude:true},\n  provider: {require_parameters:true, allow_fallbacks:true}\n};\n\nreturn [{json:{...j, openrouter_body}}];"
+      },
+      "id": "887105ab-a071-46e5-82e0-3c6dc2910001",
+      "name": "Prepare Review Processing",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer YOUR_OPENROUTER_API_KEY"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Title",
+              "value": "AI Review Assistant MVP"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify($json.openrouter_body) }}",
+        "options": {}
+      },
+      "id": "9a7f0eec-d584-4046-b2b8-81195ccaaae6",
+      "name": "OpenRouter Process Review",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1380,
+        100
+      ],
+      "retryOnFail": false,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('Prepare Review Processing').first().json;\n\nfunction apiErrorMessage(e) {\n  const status = Number(e?.status || e?.statusCode || e?.code || 0);\n  const raw = String(e?.message || '');\n  if (status === 402) return 'На OpenRouter закончился баланс. Пополните счёт и попробуйте ещё раз. (402)';\n  if (status === 429) return 'OpenRouter временно ограничил частоту запросов. Подождите немного и попробуйте ещё раз. (429)';\n  if (status === 401) return 'OpenRouter отклонил API-ключ. Проверьте ключ. (401)';\n  if (status === 403) return 'OpenRouter или провайдер модели отклонил доступ. (403)';\n  if (status === 404) return 'OpenRouter не нашёл выбранную модель. (404)';\n  if (status === 400) return 'OpenRouter не принял запрос. Ошибка конфигурации API. (400)';\n  return `Не удалось обратиться к OpenRouter${status ? ` (код ${status})` : ''}${raw ? `: ${raw.slice(0,180)}` : ''}`;\n}\nif ($json?.error) return [{json:{chat_id:ctx.chat_id,send_kind:'error',ui_text:apiErrorMessage($json.error)}}];\n\nfunction responseText(response) {\n  const content = response?.choices?.[0]?.message?.content;\n  if (typeof content === 'string') return content.trim();\n  if (Array.isArray(content)) return content.map(p => typeof p?.text === 'string' ? p.text : '').join('').trim();\n  return '';\n}\nfunction parseObject(raw) {\n  if (!raw) return null;\n  let s = raw.replace(/^```(?:json)?\\s*/i,'').replace(/\\s*```$/i,'').trim();\n  try { return JSON.parse(s); } catch {}\n  const a=s.indexOf('{'), b=s.lastIndexOf('}');\n  if (a >= 0 && b > a) { try { return JSON.parse(s.slice(a,b+1)); } catch {} }\n  return null;\n}\n\nconst raw = responseText($json);\nconst parsed = parseObject(raw);\nif (!parsed) {\n  return [{json:{chat_id:ctx.chat_id,send_kind:'error',ui_text:'Модель вернула некорректный результат. Отправьте отзыв ещё раз.'}}];\n}\n\nconst validStatuses=['ok','no_review','multiple_reviews','unreadable'];\nlet status=validStatuses.includes(parsed.status) ? parsed.status : 'ok';\nconst reviewText=String(parsed.review_text || ctx.review_text || '').trim();\nconst preliminaryAnswer=String(parsed.answer || '').trim();\n// Если модель пометила скрин как unreadable, но фактически извлекла нормальный отзыв и ответ — считаем обработку успешной.\nif (status === 'unreadable' && reviewText.length >= 25 && preliminaryAnswer.length >= 15) status='ok';\nif (status === 'ok' && !reviewText) status='unreadable';\n\nif (status !== 'ok') {\n  const messages={\n    no_review:'Не удалось найти клиентский отзыв на изображении. Пришлите другой скриншот или отправьте текстом.',\n    multiple_reviews:'На изображении найдено несколько отдельных отзывов. Пришлите один отзыв отдельным скриншотом.',\n    unreadable:'Не удалось уверенно прочитать основной текст отзыва. Пришлите более чёткий скриншот или отправьте текстом.'\n  };\n  return [{json:{chat_id:ctx.chat_id,send_kind:'error',ui_text:messages[status]}}];\n}\n\nconst sentiment=['positive','neutral','negative'].includes(parsed.sentiment) ? parsed.sentiment : 'neutral';\nconst severity=['low','medium','high'].includes(parsed.severity) ? parsed.severity : 'medium';\nconst issueSource=['product','seller','marketplace','delivery','unclear'].includes(parsed.issue_source) ? parsed.issue_source : 'unclear';\nconst topic=String(parsed.topic || 'Отзыв клиента').trim().slice(0,250);\nconst answer=preliminaryAnswer;\nif (!answer) return [{json:{chat_id:ctx.chat_id,send_kind:'error',ui_text:'Отзыв удалось прочитать, но модель не сформировала ответ. Отправьте отзыв ещё раз.'}}];\n\nconst analysis={sentiment,topic,severity,requires_human:Boolean(parsed.requires_human),issue_source:issueSource};\nconst store=$getWorkflowStaticData('global');\nif(!store.sessions) store.sessions={};\nconst key=String(ctx.chat_id);\nconst session=store.sessions[key] || {stage:'waiting_review'};\nsession.stage='waiting_review';\nsession.company_type=ctx.company_type;\nsession.platform=ctx.platform;\nsession.last_review=reviewText.slice(0,8000);\nsession.last_analysis=analysis;\nsession.last_answer=answer;\nstore.sessions[key]=session;\n\nconst esc=s=>String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');\nconst sentimentMap={positive:'позитивная',neutral:'нейтральная',negative:'негативная'};\nconst severityMap={low:'низкая',medium:'средняя',high:'высокая'};\nconst warning=(severity==='high'||analysis.requires_human)?'\\n\\n⚠️ <b>Требует проверки сотрудником перед публикацией</b>':'';\nconst ui=`<b>Площадка:</b> ${esc(ctx.platform)}\\n<b>Тональность:</b> ${esc(sentimentMap[sentiment])}\\n<b>Проблема:</b> ${esc(topic)}\\n<b>Критичность:</b> ${esc(severityMap[severity])}${warning}\\n\\n<b>Готовый ответ:</b>\\n\\n${esc(answer)}`;\nreturn [{json:{chat_id:ctx.chat_id,send_kind:'result',ui_text:ui}}];"
+      },
+      "id": "b5acb456-7cde-44b0-bbd8-bfc26714aecb",
+      "name": "Parse & Save Review",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1640,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const j=$input.first().json;\nconst typeInstruction={\n  regenerate:'Напиши другой вариант ответа. Не повторяй формулировки предыдущего ответа, но сохрани фактический смысл.',\n  shorter:'Сделай ответ заметно короче, сохрани ключевой смысл и естественность.',\n  friendlier:'Сделай ответ дружелюбнее и живее, но без фамильярности и лишних эмодзи.',\n  context:`Пересобери ответ с учётом дополнительного подтверждённого контекста сотрудника: ${j.additional_context}. Используй этот факт там, где он естественно помогает ответу. Не выдумывай детали и не раскрывай внутреннюю информацию, если она не нужна клиенту.`\n}[j.revision_type] || 'Напиши новый корректный вариант ответа.';\n\nconst platformRules=j.platform==='Avito'\n  ? 'Avito: прямой, живой стиль; фокус на сделке/услуге/товаре и коммуникации.'\n  : j.platform==='Яндекс Карты / 2ГИС'\n    ? 'Яндекс Карты / 2ГИС: публичная репутация; ответ должен хорошо выглядеть для будущих клиентов.'\n    : 'Маркетплейсы: фокус на товаре; не бери на продавца ответственность за доставку или площадку без фактов.';\n\nconst prompt=`Отредактируй ответ компании на клиентский отзыв.\n\nКомпания: ${j.company_type}\nПлощадка: ${j.platform}\nИсходный отзыв: ${j.last_review}\nАнализ: ${JSON.stringify(j.last_analysis)}\nПредыдущий ответ: ${j.last_answer}\n\nЗадача: ${typeInstruction}\n${platformRules}\n\nПравила:\n- Не выдумывай факты.\n- Не обещай компенсации, скидки или возвраты без подтверждения.\n- Не спорь с клиентом и не признавай неподтверждённую юридическую вину.\n- Пиши по-русски, естественно и кратко.\n- Верни ТОЛЬКО готовый текст ответа компании. Без JSON, без Markdown, без подписи \"Ответ:\" и без пояснений.`;\n\nconst openrouter_body={\n  models:['google/gemini-2.5-flash-lite','google/gemini-3.1-flash-lite'],\n  messages:[{role:'user',content:prompt}],\n  max_tokens:600,\n  temperature:0.4,\n  provider:{allow_fallbacks:true}\n};\nreturn [{json:{...j,openrouter_body}}];"
+      },
+      "id": "dba009f4-c04f-4961-af2c-4e9ee1300b4d",
+      "name": "Prepare Revision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer YOUR_OPENROUTER_API_KEY"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Title",
+              "value": "AI Review Assistant MVP"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify($json.openrouter_body) }}",
+        "options": {}
+      },
+      "id": "dfc4d982-0466-4e42-91e3-7aac53011805",
+      "name": "OpenRouter Revise Answer",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        940,
+        420
+      ],
+      "retryOnFail": false,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx=$('Prepare Revision').first().json;\nfunction errMsg(e){\n  const status=Number(e?.status||e?.statusCode||e?.code||0);\n  if(status===402) return 'На OpenRouter закончился баланс. Пополните счёт и попробуйте ещё раз. (402)';\n  if(status===429) return 'OpenRouter временно ограничил частоту запросов. Подождите немного и попробуйте ещё раз. (429)';\n  if(status===401) return 'OpenRouter отклонил API-ключ. Проверьте ключ. (401)';\n  return `Не удалось изменить ответ${status?` (код ${status})`:''}. Попробуйте ещё раз.`;\n}\nif($json?.error) return [{json:{chat_id:ctx.chat_id,send_kind:'error',show_cancel:ctx.revision_type==='context',ui_text:errMsg($json.error)}}];\n\nconst choice=$json?.choices?.[0];\nconst content=choice?.message?.content;\nlet raw=typeof content==='string' ? content.trim() : Array.isArray(content) ? content.map(p=>typeof p?.text==='string'?p.text:'').join('').trim() : (typeof content?.text==='string'?content.text.trim():'');\nraw=raw.replace(/^```(?:text|markdown)?\\s*/i,'').replace(/\\s*```$/i,'').trim();\nlet answer=raw;\n// Мягкая совместимость: если модель всё же вернула JSON или JSON-строку, извлечём текст, но JSON не является обязательным.\nif(raw.startsWith('{')&&raw.endsWith('}')){try{const obj=JSON.parse(raw);if(typeof obj?.answer==='string')answer=obj.answer.trim();}catch{}}\nif((answer.startsWith('\"')&&answer.endsWith('\"'))||(answer.startsWith(\"'\")&&answer.endsWith(\"'\"))){\n  if(answer.startsWith('\"')){try{const s=JSON.parse(answer);if(typeof s==='string')answer=s.trim();}catch{}}\n}\nanswer=answer.replace(/^Ответ\\s*:\\s*/i,'').trim();\nif(!answer) {\n  const finish=String(choice?.finish_reason||'');\n  const msg=finish==='length' ? 'Модель не успела сформировать ответ из-за ограничения длины. Попробуйте ещё раз.' : 'Модель не вернула новый текст ответа. Попробуйте ещё раз.';\n  return [{json:{chat_id:ctx.chat_id,send_kind:'error',show_cancel:ctx.revision_type==='context',ui_text:msg}}];\n}\n\nconst store=$getWorkflowStaticData('global');\nif(!store.sessions) store.sessions={};\nconst key=String(ctx.chat_id);\nconst session=store.sessions[key]||{stage:'waiting_review'};\nsession.stage='waiting_review';\nsession.last_answer=answer;\nstore.sessions[key]=session;\n\nconst a=ctx.last_analysis;\nconst esc=s=>String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');\nconst sentimentMap={positive:'позитивная',neutral:'нейтральная',negative:'негативная'};\nconst severityMap={low:'низкая',medium:'средняя',high:'высокая'};\nconst warning=(a.severity==='high'||a.requires_human)?'\\n\\n⚠️ <b>Требует проверки сотрудником перед публикацией</b>':'';\nconst ui=`<b>Площадка:</b> ${esc(ctx.platform)}\\n<b>Тональность:</b> ${esc(sentimentMap[a.sentiment]||a.sentiment)}\\n<b>Проблема:</b> ${esc(a.topic)}\\n<b>Критичность:</b> ${esc(severityMap[a.severity]||a.severity)}${warning}\\n\\n<b>Готовый ответ:</b>\\n\\n${esc(answer)}`;\nreturn [{json:{chat_id:ctx.chat_id,send_kind:'result',ui_text:ui}}];"
+      },
+      "id": "b3f44cc1-8faa-4a25-8fad-926fc7fa05e9",
+      "name": "Parse & Save Revision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "1d0f128d-4e6d-4e1e-9186-9dfa85192db3",
+                    "leftValue": "={{ $json.send_kind }}",
+                    "rightValue": "result",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "result"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "44d742e5-ee78-4024-a05c-0a6977a0cac2",
+                    "leftValue": "={{ $json.send_kind }}",
+                    "rightValue": "error",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "error"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "d365b1b8-b385-4b04-934c-88797e1e51be",
+      "name": "Result Switch",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        2360,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telegram.org/botYOUR_TELEGRAM_BOT_TOKEN/sendMessage",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ chat_id: $json.chat_id, text: $json.ui_text, parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{text:'🔄 Другой вариант',callback_data:'regenerate'},{text:'✂️ Короче',callback_data:'shorter'}],[{text:'🙂 Дружелюбнее',callback_data:'friendlier'},{text:'➕ Добавить контекст',callback_data:'add_context'}],[{text:'⚙️ Настройки',callback_data:'settings'}]] } }) }}",
+        "options": {}
+      },
+      "id": "42d52f86-5994-4bd6-8245-4e75ed8645ee",
+      "name": "Send Result",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        2600,
+        100
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 500
+    },
+    {
+      "parameters": {
+        "content": "## AI Review Assistant — MVP v6\n\n- Telegram + n8n + OpenRouter\n- Первичная обработка: Gemini 3.1 Flash Lite (vision + JSON)\n- Правки ответа: Gemini 2.5 Flash Lite → fallback Gemini 3.1 Flash Lite\n- Исправлены кнопки: Другой вариант / Короче / Дружелюбнее / Добавить контекст\n- Добавлена inline-кнопка ❌ Отмена для настроек, смены компании/площадки и добавления контекста\n- Отмена не стирает текущие данные; данные очищаются только после фактической смены компании/площадки\n\n⚠️ Приватный экспорт: содержит реальные API-ключи. Не публиковать в GitHub/портфолио.",
+        "height": 300,
+        "width": 600
+      },
+      "id": "214f1c21-84fb-4605-bbb5-990dc85134ec",
+      "name": "README",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1260,
+        -460
+      ]
+    }
+  ],
+  "connections": {
+    "Setup Trigger": {
+      "main": [
+        [
+          {
+            "node": "Prepare Webhook Registration",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Webhook Registration": {
+      "main": [
+        [
+          {
+            "node": "Register Telegram Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Telegram Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Telegram Update": {
+      "main": [
+        [
+          {
+            "node": "Route & Session",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route & Session": {
+      "main": [
+        [
+          {
+            "node": "Action Switch",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Prepare Callback Ack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Callback Ack": {
+      "main": [
+        [
+          {
+            "node": "Ack Callback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Action Switch": {
+      "main": [
+        [
+          {
+            "node": "Send Plain",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Choose Platform",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Telegram Get File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Review Processing",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Revision",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Settings Menu",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram Get File": {
+      "main": [
+        [
+          {
+            "node": "Prepare Photo Download",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Photo Download": {
+      "main": [
+        [
+          {
+            "node": "Photo File Switch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Photo File Switch": {
+      "main": [
+        [
+          {
+            "node": "Download Photo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Plain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Photo": {
+      "main": [
+        [
+          {
+            "node": "Prepare Review Processing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Review Processing": {
+      "main": [
+        [
+          {
+            "node": "OpenRouter Process Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenRouter Process Review": {
+      "main": [
+        [
+          {
+            "node": "Parse & Save Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Save Review": {
+      "main": [
+        [
+          {
+            "node": "Result Switch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Revision": {
+      "main": [
+        [
+          {
+            "node": "OpenRouter Revise Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenRouter Revise Answer": {
+      "main": [
+        [
+          {
+            "node": "Parse & Save Revision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Save Revision": {
+      "main": [
+        [
+          {
+            "node": "Result Switch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Result Switch": {
+      "main": [
+        [
+          {
+            "node": "Send Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Plain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": []
+}
